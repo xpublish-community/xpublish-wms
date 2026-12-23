@@ -328,7 +328,7 @@ class ROMSGrid(Grid):
             longitude, latitude = da.cf["longitude"], da.cf["latitude"]
             if longitude.dims != latitude.dims or longitude.ndim != 2:
                 raise ValueError(
-                    f"Expected matching 2D ROMS coordinates for {parameter}"
+                    f"Expected matching 2D ROMS coordinates for {parameter}",
                 )
             eta_dim, xi_dim = longitude.dims
             spatial_dims.update({eta_dim: 0, xi_dim: 0})
