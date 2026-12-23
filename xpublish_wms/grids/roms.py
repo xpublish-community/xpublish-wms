@@ -1,18 +1,13 @@
-from typing import Optional, Union
+from typing import Optional, TypeVar, Union
 
 import dask.array as dask_array
 import numpy as np
 import xarray as xr
 
 from xpublish_wms.grids.grid import Grid, RenderMethod
-from xpublish_wms.utils import (
-    bilinear_interp,
-    lat_lng_find_quad,
-    lat_lng_quad_percentage,
-    strip_float,
-    to_lnglat_allow_over,
-    to_mercator,
-)
+from xpublish_wms.utils import to_lnglat_allow_over, to_mercator
+
+_GridData = TypeVar("_GridData", bound=Union[xr.DataArray, xr.Dataset])
 
 
 class ROMSGrid(Grid):
@@ -39,24 +34,27 @@ class ROMSGrid(Grid):
         """The land/sea mask for one of the staggered grids, eg 'rho' or 'u'."""
 
         # use the wet/dry mask when available, otherwise use the standard mask.
-        mask = self.ds.get(f"wetdry_mask_{grid_point}") or self.ds.get(
-            f"mask_{grid_point}",
-        )
+        mask = self.ds.get(f"wetdry_mask_{grid_point}")
+        if mask is None:
+            mask = self.ds.get(f"mask_{grid_point}")
         if mask is None:
             return None
 
         if "time" in mask.cf.coords:
-            mask = mask.cf.isel(time=0).squeeze(drop=True).cf.drop_vars("time")
-        else:
-            mask = mask.cf.squeeze(drop=True)
+            mask = mask.cf.isel(time=0, drop=True)
 
-        return mask
+        return mask.squeeze(drop=True)
 
     def mask(
         self,
-        da: Union[xr.DataArray, xr.Dataset],
-    ) -> Union[xr.DataArray, xr.Dataset]:
+        da: _GridData,
+        indexers: Optional[dict[str, slice]] = None,
+    ) -> _GridData:
         mask = self.grid_mask(da.cf["latitude"].name.split("_")[-1])
+        if indexers is not None:
+            da = da.isel(indexers)
+            if mask is not None:
+                mask = mask.isel(indexers, missing_dims="ignore")
         if mask is None:
             return da
 
@@ -67,8 +65,10 @@ class ROMSGrid(Grid):
         self,
         da: xr.DataArray,
         crs: str,
-        render_context: Optional[dict] = dict(),
-    ) -> tuple[xr.DataArray, Optional[xr.DataArray], Optional[xr.DataArray]]:
+        render_context: Optional[dict] = None,
+    ) -> tuple[xr.DataArray, dict]:
+        if render_context is None:
+            render_context = {}
         if not render_context.get("masked", False):
             da = self.mask(da)
 
@@ -98,10 +98,34 @@ class ROMSGrid(Grid):
 
         return da, render_context
 
+    def _valid_cells(self, corner_ll, corner_lr, corner_ur, corner_ul):
+        # most models - cell is valid if lower left corner is finite
+        valid = np.isfinite(corner_ll)
+
+        # Some models can have unusable coordinates at masked corners.
+        if any(
+            sub in self.ds.attrs.get("title", "").lower()
+            for sub in ("cbofs", "dbofs", "nyofs")
+        ):
+            valid = (
+                valid
+                & np.isfinite(corner_lr)
+                & np.isfinite(corner_ur)
+                & np.isfinite(corner_ul)
+            )
+        return valid
+
+    @staticmethod
+    def _cell_triangles(eta, xi, n_xi):
+        # split cell into triangles for trimesh rendering
+        lower_left = eta * n_xi + xi
+        offsets = np.array([[0, 1, n_xi + 1], [0, n_xi + 1, n_xi]])
+        return (lower_left[:, None, None] + offsets).reshape(-1, 3)
+
     def tessellate(
         self,
         da: xr.DataArray,
-        render_context: Optional[dict] = {},
+        render_context: Optional[dict] = None,
     ) -> tuple[np.ndarray, dict]:
         """
         Builds the ROMS cells in a way that exactly matches the native grids for tested ROMS models (CBOFS, DBOFS, TBOFS, etc.)
@@ -133,49 +157,18 @@ class ROMSGrid(Grid):
         is that directly rendering the quads as triangles is considerably faster than using quadmesh,
         which has to infer the corners of each cell.
         """
+        if render_context is None:
+            render_context = {}
         x = np.asarray(da.x.values)
         y = np.asarray(da.y.values)
         z = np.asarray(da.values)
 
-        n_eta, n_xi = z.shape
-
-        # Get the corners of each cell
         corner_ll = z[:-1, :-1]
-        corner_lr = z[:-1, 1:]
-        corner_ur = z[1:, 1:]
-        corner_ul = z[1:, :-1]
-
-        # check all corners for the "special case" ROMS models that have invalid lat/lng for masked cells (see docstring)
-        # TODO figure out if there's a better way to detect these models than checking the dataset name
-        if any(
-            sub in self.ds.attrs.get("title", "").lower()
-            for sub in ["cbofs", "dbofs", "nyofs"]
-        ):
-            valid = (
-                np.isfinite(corner_ll)
-                & np.isfinite(corner_lr)
-                & np.isfinite(corner_ur)
-                & np.isfinite(corner_ul)
-            )
-        else:
-            valid = np.isfinite(corner_ll)
-
+        valid = self._valid_cells(corner_ll, z[:-1, 1:], z[1:, 1:], z[1:, :-1])
         eta, xi = np.nonzero(valid)
-
-        # Flattened (row-major) index of each rho corner into the vertex table
-        v_ll = eta * n_xi + xi
-        v_lr = eta * n_xi + (xi + 1)
-        v_ur = (eta + 1) * n_xi + (xi + 1)
-        v_ul = (eta + 1) * n_xi + xi
-
-        # Split each quad along one diagonal into two triangles
-        triangles = np.empty((2 * eta.size, 3), dtype=np.int64)
-        triangles[0::2] = np.stack([v_ll, v_lr, v_ur], axis=1)
-        triangles[1::2] = np.stack([v_ll, v_ur, v_ul], axis=1)
+        triangles = self._cell_triangles(eta, xi, z.shape[1])
 
         # Both triangles of a quad take the lower-left corner's value
-        # TODO do we want to instead take an average of the valid corner values?
-        # more accurate, but slower
         cell_z = corner_ll[eta, xi]
         tri_z = np.repeat(cell_z, 2)
 
@@ -264,6 +257,57 @@ class ROMSGrid(Grid):
         da = da.isel(sel_dims)
         return da, render_context
 
+    def _cells_at_point(
+        self,
+        x: np.ndarray,
+        y: np.ndarray,
+        point_x: float,
+        point_y: float,
+    ) -> list[tuple[int, int]]:
+        # Return the indices of the cells that contain the given point.
+
+        if min(x.shape) < 2:
+            return []
+
+        # The point is considered to be inside a cell if it lies within the
+        # quadrilateral defined by the cell's four corner points. This is done
+        # by first identifying candidate cells whose bounding boxes contain the
+        # point, and then refining the selection using a triangle-based test
+        # to account for the actual shape of the cell.
+        def brackets(values, point):
+            corners = np.lib.stride_tricks.sliding_window_view(values, (2, 2))
+            return (np.fmin.reduce(corners, axis=(-2, -1)) <= point) & (
+                point <= np.fmax.reduce(corners, axis=(-2, -1))
+            )
+
+        # find candidate cells whose bounding boxes contain the point
+        n_xi = x.shape[1]
+        eta, xi = np.nonzero(brackets(x, point_x) & brackets(y, point_y))
+
+        # For each candidate cell, generate the triangles that make up the cell.
+        # This allows for a more accurate point-in-cell test that accounts for the
+        # actual shape of the quadrilateral, rather than just its bounding box.
+        triangles = self._cell_triangles(eta, xi, n_xi)
+        tx, ty = x.ravel()[triangles], y.ravel()[triangles]
+        finite = (np.isfinite(tx) & np.isfinite(ty)).all(axis=1)
+        triangles, tx, ty = triangles[finite], tx[finite], ty[finite]
+
+        # Use the same half-open edge convention as the triangle rasterizer.
+        area = (tx[:, 1] - tx[:, 0]) * (ty[:, 2] - ty[:, 0]) - (ty[:, 1] - ty[:, 0]) * (
+            tx[:, 2] - tx[:, 0]
+        )
+        reverse = area > 0
+        tx[reverse], ty[reverse] = tx[reverse, ::-1], ty[reverse, ::-1]
+        dx, dy = np.roll(tx, -1, axis=1) - tx, np.roll(ty, -1, axis=1) - ty
+
+        # Compute the edge vectors and determine if the point lies inside each triangle.
+        # The point is considered inside if it is on the correct side of all three edges.
+        edge = dy * (point_x - tx) - dx * (point_y - ty)
+        closed = (dy < 0) | ((dy == 0) & (dx < 0))
+        inside = (area != 0) & ((edge > 0) | ((edge == 0) & closed)).all(axis=1)
+        indices = np.unique(triangles[inside, 0])
+        return [divmod(int(index), n_xi) for index in indices]
+
     def sel_lat_lng(
         self,
         subset: xr.Dataset,
@@ -271,97 +315,55 @@ class ROMSGrid(Grid):
         lat,
         parameters,
     ) -> tuple[xr.Dataset, list, list]:
-        unique_dims = dict()
+        """Return the flat-shaded ROMS cell value in the viewer's tile projection."""
+        point_x, point_y = to_mercator.transform(lng, lat)
+        if not (np.isfinite(point_x) and np.isfinite(point_y)):
+            raise ValueError(f"Cannot reproject ROMS point ({lng}, {lat}) to EPSG:3857")
+
+        point_values = {}
+        spatial_dims = {}
+        point_coords = {}
         for parameter in parameters:
-            # using a custom mask for now because mask() can cause nan values in quads where there should be 4 corners of data
-            mask = self.ds[
-                f'mask_{subset[parameter].cf["latitude"].name.split("_")[1]}'
-            ]
-            if "time" in mask.cf.coords:
-                mask = mask.cf.isel(time=0).squeeze(drop=True).cf.drop_vars("time")
-            else:
-                # We apparently need to deep copy because for some reason
-                # if we dont this function will overwrite the mask in the dataset
-                # I'm guessing that squeeze is a no-op if there are no length 1
-                # dimensions
-                mask = mask.cf.squeeze(drop=True).copy(deep=True)
+            da = subset[parameter]
+            longitude, latitude = da.cf["longitude"], da.cf["latitude"]
+            if longitude.dims != latitude.dims or longitude.ndim != 2:
+                raise ValueError(
+                    f"Expected matching 2D ROMS coordinates for {parameter}"
+                )
+            eta_dim, xi_dim = longitude.dims
+            spatial_dims.update({eta_dim: 0, xi_dim: 0})
+            point_coords[longitude.name] = ((), lng, longitude.attrs)
+            point_coords[latitude.name] = ((), lat, latitude.attrs)
 
-            subset[parameter] = subset[parameter].where(mask > 0.99)
-
-            # copy unique dims from each parameter
-            for dim in subset[parameter].dims[-2:]:
-                if dim not in unique_dims:
-                    unique_dims[dim] = 0
-
-        # cut the dataset down to 1 point, the values are adjusted anyhow so doesn't matter the point
-        ret_subset = subset.isel(unique_dims)
-
-        # ROMs can use different lng/lat arrays for different variables, so all variables need to be updated
-        lng_variables = list(ret_subset.cf[["longitude"]].coords)
-        # adjust all lng variables to the requested point
-        for lng_name in lng_variables:
-            ret_subset.__setitem__(
-                lng_name,
-                (
-                    ret_subset[lng_name].dims,
-                    np.full(ret_subset[lng_name].shape, lng),
-                    ret_subset[lng_name].attrs,
-                ),
+            # Only read data/land masks for cells that contain the projected point (speedup)
+            projected, _ = self.project(da, "EPSG:3857", {"masked": True})
+            cells = self._cells_at_point(
+                projected.x.values,
+                projected.y.values,
+                point_x,
+                point_y,
             )
-        lat_variables = list(ret_subset.cf[["latitude"]].coords)
-        # adjust all lat variables to the requested point
-        for lat_name in lat_variables:
-            ret_subset.__setitem__(
-                lat_name,
-                (
-                    ret_subset[lat_name].dims,
-                    np.full(ret_subset[lat_name].shape, lat),
-                    ret_subset[lat_name].attrs,
-                ),
-            )
-
-        for parameter in parameters:
-            lng_values = subset[parameter].cf["longitude"].values
-            lat_values = subset[parameter].cf["latitude"].values
-
-            # find if the selected lng/lat is within a quad
-            valid_quad = lat_lng_find_quad(lng, lat, lng_values, lat_values)
-
-            # if no -> set all values to nan
-            if valid_quad is None:
-                ret_subset.__setitem__(
-                    parameter,
-                    (
-                        ret_subset[parameter].dims,
-                        np.full(ret_subset[parameter].shape, np.nan),
-                        ret_subset[parameter].attrs,
-                    ),
+            value = None
+            for eta, xi in cells:
+                cell = self.mask(
+                    da,
+                    {eta_dim: slice(eta, eta + 2), xi_dim: slice(xi, xi + 2)},
                 )
-            # if yes -> interpolate the values using bilinear interpolation
-            else:
-                percent_quad, percent_point = lat_lng_quad_percentage(
-                    lng,
-                    lat,
-                    lng_values,
-                    lat_values,
-                    valid_quad,
+                corner_ll = cell.isel({eta_dim: 0, xi_dim: 0}, drop=True)
+                corner_lr = cell.isel({eta_dim: 0, xi_dim: 1}, drop=True)
+                corner_ur = cell.isel({eta_dim: 1, xi_dim: 1}, drop=True)
+                corner_ul = cell.isel({eta_dim: 1, xi_dim: 0}, drop=True)
+                cell_value = corner_ll.where(
+                    self._valid_cells(corner_ll, corner_lr, corner_ur, corner_ul),
                 )
-                values = subset[parameter].values[
-                    ...,
-                    valid_quad[0][0] : (valid_quad[1][0] + 1),
-                    valid_quad[0][1] : (valid_quad[1][1] + 1),
-                ]
-
-                new_value = bilinear_interp(percent_point, percent_quad, values)
-                ret_subset.__setitem__(
-                    parameter,
-                    (
-                        ret_subset[parameter].dims,
-                        np.full(ret_subset[parameter].shape, new_value),
-                        ret_subset[parameter].attrs,
-                    ),
+                value = cell_value if value is None else value.fillna(cell_value)
+            if value is None:
+                value = xr.full_like(
+                    da.isel({eta_dim: 0, xi_dim: 0}, drop=True),
+                    np.nan,
+                    dtype=np.result_type(da.dtype, np.float32),
                 )
+            point_values[parameter] = (value.dims, value.data, da.attrs)
 
-        x_axis = [strip_float(ret_subset.cf[["longitude"]][lng_variables[0]])]
-        y_axis = [strip_float(ret_subset.cf[["latitude"]][lat_variables[0]])]
-        return ret_subset, x_axis, y_axis
+        selected = subset.isel(spatial_dims).assign(point_values)
+        return selected.assign_coords(point_coords), [float(lng)], [float(lat)]
